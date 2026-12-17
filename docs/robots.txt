@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://walidboulanouar.github.io/freefall/sitemap.xml
