@@ -14,16 +14,19 @@ import sys
 from websockets.asyncio.server import serve
 
 from freefall.config import Config
-from freefall.server import Hub
+from freefall.server import Hub, _SessionTokenFile, session_token_path
 
 
 async def main(args) -> None:
     cfg = Config(provider=args.provider, decider="fake", stt="fake:search", data_dir=args.data_dir)
     hub = Hub(cfg)
-    async with serve(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None]) as server:
+    async with serve(
+        hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], process_request=hub.process_request
+    ) as server:
         port = server.sockets[0].getsockname()[1]
-        print(f"PORT {port}", flush=True)
-        await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)
+        async with _SessionTokenFile(session_token_path(port), port, hub.auth_token):
+            print(f"PORT {port}", flush=True)
+            await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)
 
 
 if __name__ == "__main__":

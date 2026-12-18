@@ -16,7 +16,7 @@ from freefall.config import Config
 from freefall.mcp import build
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
-from freefall.server import Hub
+from freefall.server import Hub, auth_headers
 from freefall.server.session import HEADER, Session
 from freefall.server.dispatch import WireGate, stale
 from freefall.commands import parse_line
@@ -49,8 +49,16 @@ async def until(ws, kind, **fields):
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **create):
-    hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
+async def client(mode="dry-run", *, allow_drive=False, brain_confirmations=True, **create):
+    hub = Hub(
+        Config(
+            provider="fake",
+            decider="fake",
+            stt="fake:search",
+            allow_drive=allow_drive,
+            confirmations=brain_confirmations,
+        )
+    )
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(
@@ -113,7 +121,7 @@ def test_nack_stops_pending_and_requires_fresh_frame():
         async with client() as (ws, s):
             await send(ws, "input.text.append", text="test")
             await until(ws, "computer.commands")
-            await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[])
+            await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[], released=[])
             await until(ws, "computer.label.updated", label="Paused")
             await until(ws, "task.updated", state="stopped")
             assert not s.pending and s.job.done()
@@ -152,9 +160,20 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
     asyncio.run(run())
 
 
-def test_confirmations_off_never_asks():
+def test_confirmations_off_never_asks(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
+        # Client-declared confirmations=False cannot disable brain confirmations.
         async with client("background", confirmations=False) as (ws, s):
+            assert s.confirmations is True and s.capture_mode == "screen"
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            assert "denied" in (await work)[0]
+
+        # Brain-configured confirmations=False disables confirmations as intended.
+        async with client("background", brain_confirmations=False) as (ws, s):
             assert s.confirmations is False and s.capture_mode == "screen"
             work = asyncio.create_task(s.call("act", lines=[DELETE]))
             command = (await until(ws, "computer.commands"))["cmds"][0]
@@ -169,10 +188,10 @@ def test_consent_confirmation_and_revocation(monkeypatch):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        async with client() as (ws, s):
+        async with client(allow_drive=True) as (ws, s):
             with pytest.raises(ValueError):
                 await s.call("set_mode", mode="drive")
-            await send(ws, "client.state", drive_consent=True)
+            await send(ws, "client.state", held=[], pointer=dict(x=0, y=0), drive_consent=True)
             await send(ws, "bad")
             await until(ws, "error")
             await s.call("set_mode", mode="drive")
@@ -182,7 +201,7 @@ def test_consent_confirmation_and_revocation(monkeypatch):
             assert "denied" in (await work)[0]
             work = asyncio.create_task(s.call("act", lines=[DELETE]))
             await until(ws, "confirm.request")
-            await send(ws, "client.state", drive_consent=False)
+            await send(ws, "client.state", held=[], pointer=dict(x=0, y=0), drive_consent=False)
             with pytest.raises(ValueError):
                 await work
             await until(ws, "computer.label.updated", label="Paused")
@@ -194,7 +213,7 @@ def test_consent_confirmation_and_revocation(monkeypatch):
 def test_drive_consent_omitted_from_planner_hints():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "client.state", drive_consent=False, frontmost_app="Notes")
+            await send(ws, "client.state", held=[], pointer=dict(x=0, y=0), drive_consent=False, frontmost_app="Notes")
             await asyncio.sleep(0.05)
             hints = "\n".join(s.brain(planning=False).hints)
             assert "drive_consent" not in hints
@@ -292,12 +311,17 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
         monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
         task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
         try:
-            uri = f"ws://127.0.0.1:{await asyncio.wait_for(ready, 5)}/v1/session"
+            port = await asyncio.wait_for(ready, 5)
+            uri = f"ws://127.0.0.1:{port}/v1/session"
+            token = json.loads((Path(directory) / f"session-{port}.json").read_text(encoding="utf-8"))["token"]
             with pytest.raises(InvalidStatus) as error:
                 await connect(uri, origin="https://example.invalid", proxy=None)
             assert error.value.response.status_code == 403
+            with pytest.raises(InvalidStatus) as unauth:
+                await connect(uri, proxy=None)
+            assert unauth.value.response.status_code == 401
             for bad in (b"{}", '{"type":"session.create","data":null}', "[" * 2000):
-                async with connect(uri, proxy=None) as ws:
+                async with connect(uri, additional_headers=auth_headers(token), proxy=None) as ws:
                     await ws.send(bad)
                     with pytest.raises(ConnectionClosedError):
                         await ws.recv()

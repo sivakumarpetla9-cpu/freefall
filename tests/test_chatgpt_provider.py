@@ -682,8 +682,10 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         try:
             with TemporaryDirectory(dir="/tmp") as tmp:
                 async with (
-                    unix_serve(hub.websocket, tmp + "/ws"),
-                    unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
+                    unix_serve(hub.websocket, tmp + "/ws", process_request=hub.process_request),
+                    unix_connect(
+                        tmp + "/ws", uri="ws://localhost/v1/session", additional_headers=hub.auth_headers()
+                    ) as ws,
                 ):
                     await send(
                         ws,

@@ -228,7 +228,14 @@ class Bench:
         from .server import Hub
 
         self.hub = Hub(self.cfg)
-        self.server = await serve(self.hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None])
+        self.server = await serve(
+            self.hub.websocket,
+            "127.0.0.1",
+            0,
+            max_size=8 << 20,
+            origins=[None],
+            process_request=self.hub.process_request,
+        )
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def fixture_up(self) -> None:
@@ -267,10 +274,12 @@ class Bench:
     async def client_up(self, log_path: Path, client: str = "headless"):
         before = set(self.hub.sessions)
         fh = log_path.open("w", encoding="utf-8")
+        env = dict(os.environ, FREEFALL_SESSION_TOKEN=self.hub.auth_token)
         proc = await asyncio.create_subprocess_exec(
             *self.client_args(client),
             stdout=fh,
             stderr=subprocess.STDOUT,
+            env=env,
         )
         for _ in range(100):
             await asyncio.sleep(0.1)

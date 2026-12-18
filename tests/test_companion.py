@@ -228,10 +228,10 @@ def test_private_mode_insert_types_only_into_the_shared_app():
     async def run():
         async with client("background") as (ws, s):
             # Private mode in Drive (as session.create with target_app and consent would set).
-            s.target_app, s.mode, s.modes, s.consent = "Notes", "drive", s.modes | {"drive"}, True
+            s.target_app, s.mode, s.modes, s.allow_drive, s.consent = "Notes", "drive", s.modes | {"drive"}, True, True
             # Another app is frontmost (the client reports null then): refused,
             # and `until` fails if any computer.commands is sent.
-            await send(ws, "client.state", held=[], frontmost_app=None)
+            await send(ws, "client.state", held=[], pointer=dict(x=0, y=0), frontmost_app=None)
             await send(ws, "answer.insert", text="Meet at 3 pm.")
             err = await until(ws, "error", code="insert")
             assert "only into the shared app" in err["message"]

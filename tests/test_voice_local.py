@@ -505,9 +505,13 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
 
     async def run():
         seen = []
-        async with serve(hub.websocket, "127.0.0.1", 0, origins=[None]) as server:
+        async with serve(
+            hub.websocket, "127.0.0.1", 0, origins=[None], process_request=hub.process_request
+        ) as server:
             port = server.sockets[0].getsockname()[1]
-            async with connect(f"ws://127.0.0.1:{port}/v1/session") as ws:
+            async with connect(
+                f"ws://127.0.0.1:{port}/v1/session", additional_headers=hub.auth_headers()
+            ) as ws:
                 await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
                 await ws.send(frame())
                 step = int(rate * 0.04) * 2

@@ -148,7 +148,7 @@ def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
     planner(monkeypatch, [["press cmd+l"], ['done "x"']], seen)
 
     async def run():
-        async with client(mode, platform="macos", drive_consent=True) as (ws, s):
+        async with client(mode, platform="macos", drive_consent=True, allow_drive=(mode == "drive")) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="open Safari and search for kites")
             c = (await until(ws, "computer.commands"))["cmds"][0]

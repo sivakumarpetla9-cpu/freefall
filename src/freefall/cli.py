@@ -15,6 +15,7 @@ from typing import TextIO
 
 from . import __version__
 from .config import Config, ConfigError, load_config, split_spec
+from .redact import redact
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -195,7 +196,7 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
             return False, "FAIL no text returned within the 20-token ping limit"
         return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
-        return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
+        return False, f"FAIL {type(exc).__name__}: {redact(str(exc))[:160]}"
 
 
 def _is_loopback(url: str) -> bool:
@@ -862,6 +863,8 @@ async def _run_async(args, cfg: Config) -> int:
         if voice_task:
             voice_task.cancel()
         await aclose_all()
+        tele.close()
+        tasks.close()
 
     if result.status == "unverified":
         out(
@@ -886,8 +889,6 @@ async def _run_async(args, cfg: Config) -> int:
         f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
     )
     print(f"log: {tele.path}")
-    tele.close()
-    tasks.close()
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
 
@@ -987,6 +988,12 @@ def cmd_run(args) -> int:
             print(
                 f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
                 "so it runs in dry-run only. Pick a real model for --live."
+            )
+            return 2
+        if cfg.risk_check != "mutating":
+            print(
+                'refusing --live: risk checking cannot be disabled in live mode (set risk_check = "mutating").',
+                file=sys.stderr,
             )
             return 2
         if sys.platform == "win32" and args.no_tap:
@@ -1267,6 +1274,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
+    serve.add_argument("--allow-drive", action="store_true", help="allow clients with explicit consent to enter drive mode")
+    serve.add_argument("--allow-remote", action="store_true", help="allow binding a non-loopback host")
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -1493,6 +1502,18 @@ def cmd_serve(args):
     cfg = _config_from_args(args)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
+    if getattr(args, "allow_drive", False):
+        cfg.allow_drive = True
+    if getattr(args, "allow_remote", False):
+        cfg.allow_remote = True
+    from .server import _is_loopback_host
+
+    if not cfg.allow_remote and not _is_loopback_host(args.host):
+        print(
+            f"error: refusing to listen on non-loopback host {args.host!r} without --allow-remote",
+            file=sys.stderr,
+        )
+        return 2
     print(interpreter_line(), flush=True)
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)

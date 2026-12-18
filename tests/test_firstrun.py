@@ -293,7 +293,10 @@ def test_scripted_model_never_acts_outside_dry_run(mode):
     """Demo picked, Drive allowed: the scripted click and typing must not reach a real app."""
 
     async def run():
-        async with _session(Config(provider="fake:demo", decider="local"), mode) as (ws, s):
+        async with _session(Config(provider="fake:demo", decider="local", allow_drive=(mode == "drive")), mode) as (
+            ws,
+            s,
+        ):
             await _send(ws, "input.text.append", text="hi")
             async with asyncio.timeout(5):
                 while True:

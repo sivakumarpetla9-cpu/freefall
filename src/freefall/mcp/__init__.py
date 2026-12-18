@@ -98,6 +98,10 @@ class Bridge:
                 response = json.loads(await reader.readline())
             finally:
                 writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), 1.0)
+                except Exception:
+                    pass
             if token is not None and response.get("error") == "unauthorized":
                 response = {}  # endpoint file from an older run: use the local session
             if "error" in response:
@@ -172,8 +176,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
-        quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
-        return await bridge.call("act", lines=[f'point "{quoted}"'])
+        from ..commands import quote
+
+        single_line = " ".join(instruction.splitlines()).strip()
+        if not single_line:
+            raise ValueError("empty point instruction")
+        return await bridge.call("act", lines=[f"point {quote(single_line)}"])
 
     @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:

@@ -8,20 +8,80 @@ user profile's ACLs, and every request must carry that token.
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
+import math
 import os
 import secrets
 import struct
 import sys
 import tempfile
+import time
+import weakref
+from collections.abc import Callable
+from contextlib import suppress
+from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..redact import remember_secret
 from .dispatch import DryRunOnly
-from .session import Session
+from .session import Session, loads_strict, validate_c2b_envelope
+
+
+def _is_loopback_host(host_header: str) -> bool:
+    """True when an HTTP Host header or bind address names a loopback host."""
+    if not isinstance(host_header, str):
+        return False
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return False
+    try:
+        parts = urlsplit(f"ws://{raw}")
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None or parts.path or parts.query or parts.fragment:
+        return False
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in {"localhost", "::1"} or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _single_header(headers, name: str) -> str | None:
+    if hasattr(headers, "get_all"):
+        values = headers.get_all(name)
+        if len(values) != 1:
+            return None
+        return values[0]
+    val = headers.get(name)
+    return val if isinstance(val, str) else None
+
+
+def auth_headers(
+    token: str, *, timestamp: float | None = None, nonce: str | None = None
+) -> dict[str, str]:
+    """Build single-use authentication headers for a /v1/session WebSocket upgrade."""
+    ts = time.time() if timestamp is None else float(timestamp)
+    return {
+        "Authorization": f"Bearer {token}",
+        "X-Freefall-Timestamp": f"{ts:.6f}",
+        "X-Freefall-Nonce": nonce if nonce is not None else secrets.token_hex(16),
+    }
+
+
+def session_token_path(port: int) -> Path:
+    """Owner-only per-launch WebSocket session token file alongside the control endpoint."""
+    return socket_path(port).with_name(f"session-{port}.json")
 
 
 def socket_path(port):
@@ -42,22 +102,113 @@ def socket_path(port):
 
 
 class Hub:
-    def __init__(self, cfg):
+    def __init__(
+        self,
+        cfg,
+        *,
+        auth_token: str | None = None,
+        token_ttl_s: float = 86400.0,
+        replay_window_s: float = 300.0,
+        clock: Callable[[], float] | None = None,
+    ):
         self.cfg = cfg
         self.sessions = set()
+        if auth_token is None:
+            self.auth_token = secrets.token_hex(32)
+        else:
+            if not isinstance(auth_token, str) or len(auth_token) < 32:
+                raise ValueError("auth_token must be at least 32 characters")
+            self.auth_token = auth_token
+        remember_secret(self.auth_token)
+        self._clock = clock or time.time
+        self.token_issued_at = self._clock()
+        self.token_ttl_s = float(token_ttl_s)
+        self.replay_window_s = float(replay_window_s)
+        self._seen_nonces: dict[str, float] = {}
+        self._authed_connections: weakref.WeakSet = weakref.WeakSet()
+
+    def auth_headers(self) -> dict[str, str]:
+        """Single-use valid auth headers for tests and local clients."""
+        return auth_headers(self.auth_token, timestamp=self._clock())
+
+    def _authenticate_request(self, headers) -> tuple[int, str] | None:
+        auth = _single_header(headers, "Authorization")
+        if auth is None or not auth.startswith("Bearer "):
+            return (HTTPStatus.UNAUTHORIZED, "unauthorized")
+        token = auth[7:]
+        if not token or not hmac.compare_digest(token, self.auth_token):
+            return (HTTPStatus.UNAUTHORIZED, "unauthorized")
+        now = self._clock()
+        if self.token_ttl_s > 0 and now > self.token_issued_at + self.token_ttl_s:
+            return (HTTPStatus.UNAUTHORIZED, "expired session token")
+        ts_raw = _single_header(headers, "X-Freefall-Timestamp")
+        nonce = _single_header(headers, "X-Freefall-Nonce")
+        if ts_raw is None or nonce is None:
+            return (HTTPStatus.UNAUTHORIZED, "missing replay headers")
+        try:
+            ts = float(ts_raw)
+        except ValueError:
+            return (HTTPStatus.UNAUTHORIZED, "invalid credential timestamp")
+        if not math.isfinite(ts) or abs(now - ts) > self.replay_window_s:
+            return (HTTPStatus.UNAUTHORIZED, "expired credential")
+        if not (16 <= len(nonce) <= 128) or not nonce.isascii() or any(c.isspace() for c in nonce):
+            return (HTTPStatus.UNAUTHORIZED, "invalid credential nonce")
+        cutoff = now - self.replay_window_s
+        stale = [k for k, seen_at in self._seen_nonces.items() if seen_at < cutoff]
+        for k in stale:
+            del self._seen_nonces[k]
+        if nonce in self._seen_nonces:
+            return (HTTPStatus.UNAUTHORIZED, "replayed credential")
+        if len(self._seen_nonces) >= 4096:
+            oldest = next(iter(self._seen_nonces))
+            del self._seen_nonces[oldest]
+        self._seen_nonces[nonce] = now
+        return None
+
+    async def process_request(self, conn, request):
+        has_origin = (
+            bool(request.headers.get_all("Origin"))
+            if hasattr(request.headers, "get_all")
+            else request.headers.get("Origin") is not None
+        )
+        if has_origin:
+            return conn.respond(HTTPStatus.FORBIDDEN, "forbidden origin\n")
+        if (_single_header(request.headers, "Upgrade") or "").lower() != "websocket":
+            return None
+        host_header = _single_header(request.headers, "Host") or ""
+        if not getattr(self.cfg, "allow_remote", False) and not _is_loopback_host(host_header):
+            return conn.respond(HTTPStatus.FORBIDDEN, "non-loopback Host rejected\n")
+        if request.path != "/v1/session":
+            return conn.respond(HTTPStatus.NOT_FOUND, "expected /v1/session\n")
+        err = self._authenticate_request(request.headers)
+        if err is not None:
+            return conn.respond(HTTPStatus(err[0]), err[1] + "\n")
+        self._authed_connections.add(conn)
+        return None
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
+        if ws not in self._authed_connections:
+            host_header = _single_header(ws.request.headers, "Host") or ""
+            if not getattr(self.cfg, "allow_remote", False) and not _is_loopback_host(host_header):
+                await ws.close(1008, "non-loopback Host rejected")
+                return
+            err = self._authenticate_request(ws.request.headers)
+            if err is not None:
+                await ws.close(1008, err[1])
+                return
+        self._authed_connections.discard(ws)
         s = Session(self.cfg, ws)
         try:
             raw = await asyncio.wait_for(ws.recv(), 10)
             if not isinstance(raw, str):
                 raise ValueError
-            first = json.loads(raw)
-            if not isinstance(first["data"], dict):
+            first = loads_strict(raw)
+            if not isinstance(first, dict) or not isinstance(first.get("data"), dict):
                 raise ValueError
+            validate_c2b_envelope(first)
             if first["type"] != "session.create":
                 raise ValueError
             await s.create(first["data"])
@@ -113,6 +264,8 @@ class Hub:
             await writer.drain()
         finally:
             writer.close()
+            with suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(), 1.0)
 
 
 class _WindowsControl:
@@ -175,13 +328,55 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg):
-    hub = Hub(cfg)
+class _SessionTokenFile:
+    """Owner-only per-launch session token file, removed cleanly on server exit."""
+
+    def __init__(self, path: Path, port: int, token: str):
+        self.path = path
+        self.port = port
+        self.token = token
+
+    async def __aenter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = None
+        try:
+            fd, name = tempfile.mkstemp(dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp")
+            tmp = Path(name)
+            if sys.platform != "win32":
+                os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"port": self.port, "token": self.token, "pid": os.getpid()}))
+            os.replace(tmp, self.path)
+        except BaseException:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+            raise
+        return self
+
+    async def __aexit__(self, *exc):
+        self.path.unlink(missing_ok=True)
+        return False
+
+
+async def serve(host, port, cfg, *, auth_token: str | None = None):
+    if not getattr(cfg, "allow_remote", False) and not _is_loopback_host(host):
+        raise ValueError("non-loopback bind host requires allow_remote")
+    hub = Hub(cfg, auth_token=auth_token)
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
-        if sys.platform == "win32":
-            control = await _start_windows_control(hub, path)
-        else:
-            control = await asyncio.start_unix_server(hub.control, path)
-        async with control:
-            await asyncio.Future()
+    async with listen(
+        hub.websocket,
+        host,
+        port,
+        max_size=8 << 20,
+        origins=[None],
+        process_request=hub.process_request,
+        logger=ws_logger(),
+    ) as ws_server:
+        actual_port = ws_server.sockets[0].getsockname()[1]
+        async with _SessionTokenFile(session_token_path(actual_port), actual_port, hub.auth_token):
+            if sys.platform == "win32":
+                control = await _start_windows_control(hub, path)
+            else:
+                control = await asyncio.start_unix_server(hub.control, path)
+            async with control:
+                await asyncio.Future()

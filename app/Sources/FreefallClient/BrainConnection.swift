@@ -1,10 +1,12 @@
 import Foundation
 import FreefallCore
+import Security
 
 /// One WebSocket to the brain (`/v1/session`). Text frames are JSON
 /// envelopes, binary frames are media. Callbacks arrive on the main queue.
 public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public let url: URL
+    public var sessionToken: String?
     public var onEvent: ((Envelope) -> Void)?
     public var onMedia: ((MediaFrame) -> Void)?
     public var onOpen: (() -> Void)?
@@ -15,10 +17,47 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public private(set) var sentFrames = 0
     public private(set) var sentEvents = 0
 
-    public init(url: URL) { self.url = url }
+    public init(url: URL, sessionToken: String? = nil) {
+        self.url = url
+        self.sessionToken = sessionToken
+    }
+
+    private func resolveToken() -> String? {
+        if let explicit = sessionToken?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let envToken = ProcessInfo.processInfo.environment["FREEFALL_SESSION_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !envToken.isEmpty {
+            return envToken
+        }
+        let port = url.port ?? 8765
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".freefall/session-\(port).json")
+        guard let data = try? Data(contentsOf: path),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = (obj["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    private static func randomNonce() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
 
     public func connect() {
-        let t = session.webSocketTask(with: url)
+        guard let token = resolveToken() else {
+            closed("missing session token (start the brain first)")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(String(format: "%.6f", Date().timeIntervalSince1970), forHTTPHeaderField: "X-Freefall-Timestamp")
+        request.setValue(Self.randomNonce(), forHTTPHeaderField: "X-Freefall-Nonce")
+        let t = session.webSocketTask(with: request)
         t.maximumMessageSize = 16 << 20
         task = t
         t.resume()

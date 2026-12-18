@@ -143,9 +143,13 @@ public final class BrainProcess {
         args = arguments
         keysPrint = BrainLaunch.fingerprint(keys)
         stdinPipe = pipe
+        let tokenFile = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".freefall/session-\(port).json").path
         let deadline = Date().addingTimeInterval(startTimeout)
         while Date() < deadline {
-            if Self.listening(host: host, port: port) { return .started }
+            if Self.listening(host: host, port: port), FileManager.default.fileExists(atPath: tokenFile) {
+                return .started
+            }
             if !p.isRunning { break }
             Thread.sleep(forTimeInterval: 0.2)
         }

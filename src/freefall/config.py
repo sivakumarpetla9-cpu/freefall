@@ -105,6 +105,10 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
+        # Server authorization policies: a working-directory config must never
+        # enable Drive mode or expose the brain beyond loopback.
+        "allow_drive",
+        "allow_remote",
     }
 )
 
@@ -192,9 +196,13 @@ class Config:
     # False: every mutating command waits for the decider.
     risk_fast_path: bool = True
     # Ask before irreversible, high-risk actions (send, delete, pay,
-    # credentials). False: never ask; deny rules still apply. A client can
-    # turn it off per session (session.create `confirmations: false`).
+    # credentials). False: never ask; deny rules still apply. Brain-enforced:
+    # an untrusted WebSocket client cannot turn confirmations off.
     confirmations: bool = True
+    # Server authorization policies: Drive mode and non-loopback listening
+    # require explicit brain-side opt-in (--allow-drive / --allow-remote).
+    allow_drive: bool = False
+    allow_remote: bool = False
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
@@ -437,6 +445,8 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if cfg.risk_check not in ("mutating", "off"):
+        raise ConfigError(f"risk_check must be 'mutating' or 'off', got {cfg.risk_check!r}")
     return cfg
 
 

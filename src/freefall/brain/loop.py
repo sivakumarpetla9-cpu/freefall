@@ -38,7 +38,8 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..providers.base import Message, Provider
-from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
+from ..redact import redact
+from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, _unside, leaves_field_at
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
@@ -66,10 +67,11 @@ def moves_focus(cmd: Command) -> bool:
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
         # Cmd (a shortcut may open a window) all may move focus.
-        return a.get("key") == "all" or a.get("key") not in MODIFIER_KEYS
+        key = a.get("key")
+        return key == "all" or (isinstance(key, str) and _unside(key) not in MODIFIER_KEYS)
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
-    return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
+    return v == "press" and not {_unside(k) for k in a["keys"]} <= MODIFIER_KEYS
 
 
 @dataclass
@@ -337,8 +339,9 @@ class Brain:
         try:
             answers = await asyncio.wait_for(self.decider.decide(questions, text=text, images=list(images)), 8.0)
         except Exception as exc:
-            self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
-            self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
+            err = redact(str(exc))
+            self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {err[:120]}")
+            self._log("decision_error", questions=[q.name for q in questions], error=err[:300])
             return None
         ms = (time.perf_counter() - t0) * 1000
         self._log(
@@ -1182,8 +1185,9 @@ class Brain:
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
             if isinstance(exc, Exception):
-                self.print(f"provider error: {type(exc).__name__}: {str(exc)[:300]}")
-                self._log("provider_error", error=str(exc)[:500])
+                err = redact(str(exc))
+                self.print(f"provider error: {type(exc).__name__}: {err[:300]}")
+                self._log("provider_error", error=err[:500])
             children = [disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()

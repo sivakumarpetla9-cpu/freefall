@@ -515,7 +515,7 @@ def test_live_protocol_events_route_audio_and_stop():
 
 @pytest.mark.parametrize(
     ("data", "voiced"),
-    [({}, False), ({"speak": False}, False), ({"speak": "yes"}, False), ({"speak": True}, True)],
+    [({}, False), ({"speak": False}, False), ({"speak": True}, True)],
 )
 def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     # Spoken replies are opt-in and off by default: the model's voice (0x03)
@@ -545,6 +545,34 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     voice, sent = asyncio.run(run())
     assert any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in sent)
     assert voice == ([3] if voiced else [])
+
+
+def test_live_start_rejects_non_bool_speak():
+    class WS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, m):
+            self.sent.append(m)
+
+    async def check_non_bool():
+        s, _ = local_session()
+        s.ws, s.local = WS(), False
+        with pytest.raises(ValueError, match="protocol violation"):
+            await s.receive(json.dumps({"type": "live.start", "data": {"speak": "yes"}}))
+        await s.live_start(speak="yes")
+        try:
+            await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
+            await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
+            for _ in range(100):
+                if any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in s.ws.sent):
+                    break
+                await asyncio.sleep(0.01)
+            assert [m[0] for m in s.ws.sent if isinstance(m, bytes)] == []
+        finally:
+            await s.live_stop()
+
+    asyncio.run(check_non_bool())
 
 
 def test_scripted_models_need_dry_run_or_a_declared_target_app():

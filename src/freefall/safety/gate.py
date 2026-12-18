@@ -136,10 +136,19 @@ WINDOWS_DENY_TEXT = re.compile(
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
           | vssadmin(?:\.exe)?\s+delete\b
+          | (?:certutil(?:\.exe)?\s+-(?:urlcache|decode)|bitsadmin(?:\.exe)?\s+/transfer|mshta(?:\.exe)?\b|wevtutil(?:\.exe)?\s+cl\b)
           | (?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-e(?:nc(?:odedcommand)?)?\s
         )""",
     re.I | re.X,
 )
+
+
+def normalize_for_windows_deny(text: str) -> str:
+    """Undo cmd ^ and PowerShell ` obfuscation while keeping path backslashes."""
+    out = re.sub(r"\^\r?\n", " ", text)
+    out = out.replace("^", "")
+    out = re.sub(r"`\r?\n", " ", out)
+    return re.sub(r"`([A-Za-z0-9_.-])", r"\1", out)
 # Windows: Shift+Delete deletes files without the Recycle Bin. Like the macOS
 # list below, only deleting asks; locking, Run and closing an app do not.
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
@@ -262,7 +271,7 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
     {"control", "shift", "tab"},
     {"control", "shift", "t"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
+CHECK_VERBS = {"click", "double", "copy", "drag", "type", "press", "el_press", "el_type", "open"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
@@ -443,9 +452,12 @@ class SafetyGate:
         self.platform = resolve_platform(platform)
         self.decider = decider
         self.fallback = LocalDecider()
+        if mode not in ("mutating", "off"):
+            raise ValueError(f"invalid safety gate mode: {mode!r}")
         self.threshold = threshold
         self.timeout_s = timeout_s
-        self.mode = mode
+        # Live safety gates must never run with risk checking turned off.
+        self.mode = "mutating" if live and mode == "off" else mode
         self.levels = levels
         self.confirm = confirm
         self.live = live
@@ -489,7 +501,8 @@ class SafetyGate:
             # The Windows check reads the raw text: normalize_for_deny drops
             # backslashes, which are path separators on Windows.
             if DENY_TEXT.search(normalize_for_deny(text)) or (
-                self.platform == "windows" and WINDOWS_DENY_TEXT.search(text)
+                self.platform == "windows"
+                and (WINDOWS_DENY_TEXT.search(text) or WINDOWS_DENY_TEXT.search(normalize_for_windows_deny(text)))
             ):
                 return Verdict("deny", "dangerous shell text")
             if has_line_break(text):

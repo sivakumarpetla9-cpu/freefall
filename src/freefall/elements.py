@@ -94,18 +94,23 @@ class ElementTable:
         The point is the element's centre in the coordinate space the model
         writes (pixels or the 0-1000 grid), so it can match ids to the image.
         """
+        from .brain.prompt import plain_note
+
         out = []
         for n, el in list(self.elements.items())[:limit]:
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
             if space == "norm1000":
                 cx, cy = round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
-            name = element_name(el)
-            line = f"#{n} {element_role(el)}"
+            role = plain_note(element_role(el))
+            name = plain_note(element_name(el))
+            line = f"#{n} {role}"
             if name:
                 line += " " + quote(name[:PROMPT_VALUE_CHARS])
             value = el.get("value")
-            if value and value != name:
-                line += " = " + quote(value[:PROMPT_VALUE_CHARS])
+            if value:
+                clean_val = plain_note(value)
+                if clean_val and clean_val != name:
+                    line += " = " + quote(clean_val[:PROMPT_VALUE_CHARS])
             if el.get("enabled") is False:
                 line += " (disabled)"
             out.append(f"{line} @{cx},{cy}")
@@ -113,12 +118,17 @@ class ElementTable:
 
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""
+        from .brain.prompt import plain_note
+
         parts = []
         for el in list(self.elements.values())[:limit]:
-            name, value = element_name(el), el.get("value")
+            role = plain_note(element_role(el))
+            name = plain_note(element_name(el))
+            raw_val = el.get("value")
+            value = plain_note(raw_val) if raw_val else ""
             if not (name or value):
                 continue
-            s = f"{element_role(el)} {quote(name[:40])}" if name else element_role(el)
+            s = f"{role} {quote(name[:40])}" if name else role
             if value and value != name:
                 s += f" = {quote(value[:PROMPT_VALUE_CHARS])}"
             parts.append(s)

@@ -209,9 +209,14 @@ def wire(cfg, body, monkeypatch):
     Image.new("RGB", (320, 200), "white").save(buf, "JPEG")
 
     async def run():
-        async with serve(Hub(cfg).websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20) as server:
+        hub = Hub(cfg)
+        async with serve(
+            hub.websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20, process_request=hub.process_request
+        ) as server:
             port = server.sockets[0].getsockname()[1]
-            async with connect(f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20) as ws:
+            async with connect(
+                f"ws://127.0.0.1:{port}/v1/session", max_size=8 << 20, additional_headers=hub.auth_headers()
+            ) as ws:
                 c = Client(ws)
                 await c.send(
                     "session.create",
