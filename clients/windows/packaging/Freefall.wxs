@@ -2,9 +2,7 @@
   Freefall for Windows: the client binary and the bundled brain (a standalone
   CPython with the brain and its pinned dependencies). WiX Toolset 5, built by
   build-msi.ps1, which stages the files and passes the two variables below.
-  Per-machine install into Program Files; bin\ goes on PATH.
-
-  Not built or installed on a real machine yet (see ../README.md).
+  Per-user install into %LOCALAPPDATA%\Programs\Freefall; bin\ goes on user PATH.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -12,14 +10,26 @@
       Manufacturer="Freefall"
       Version="$(var.Version)"
       UpgradeCode="8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
-      Scope="perMachine"
+      Scope="perUser"
       Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Freefall is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Freefall" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Freefall" />
+      </Directory>
     </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="FreefallMenuFolder" Name="Freefall" />
+    </StandardDirectory>
+
+    <Component Id="UserInstallDirs" Directory="INSTALLFOLDER" Guid="914E3D62-5714-4C9B-81F5-8C6E3B7B6B11">
+      <RegistryValue Root="HKCU" Key="Software\Freefall" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsFolder" On="uninstall" />
+      <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLFOLDER" On="uninstall" />
+    </Component>
 
     <!-- Everything build-msi.ps1 staged: bin\, brain\, freefall-brain.cmd, LICENSE. -->
     <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
@@ -27,12 +37,26 @@
     </ComponentGroup>
 
     <Component Id="PathEntry" Directory="INSTALLFOLDER" Guid="5B0D6E43-2C55-4B7A-9E0E-4C1E8F0B9A21">
-      <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
+      <RegistryValue Root="HKCU" Key="Software\Freefall" Name="PathAdded" Type="integer" Value="1" KeyPath="yes" />
+      <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="no" />
+    </Component>
+
+    <Component Id="StartMenuShortcuts" Directory="FreefallMenuFolder" Guid="A3D1F4B2-7E52-4190-9A1B-6E2F90C11408">
+      <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      <Shortcut Id="FreefallAgentShortcut"
+                Name="Freefall Agent"
+                Description="Launch Freefall Windows Desktop Agent REPL"
+                Target="[INSTALLFOLDER]bin\freefall-windows.exe"
+                Arguments="agent"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
     </Component>
 
     <Feature Id="Main" Title="Freefall" Level="1">
+      <ComponentRef Id="UserInstallDirs" />
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="StartMenuShortcuts" />
     </Feature>
   </Package>
 </Wix>

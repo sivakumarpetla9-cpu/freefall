@@ -13,20 +13,22 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::time::{Duration, Instant};
+
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use super::probe;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
@@ -47,6 +49,8 @@ const _: () = {
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
+const TREE_TIMEOUT: Duration = Duration::from_secs(4);
+const COM_TIMEOUT_MS: u32 = 2000;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -66,6 +70,10 @@ impl WinAx {
         unsafe {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                let _ = uia2.SetTransactionTimeout(COM_TIMEOUT_MS);
+                let _ = uia2.SetConnectionTimeout(COM_TIMEOUT_MS);
+            }
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -83,8 +91,107 @@ impl WinAx {
         }
     }
 
+    /// Strict password-rectangle discovery for Stage 5.1b OCR sanitization.
+    /// Fails closed if the target exited, has no visible windows, hits depth/node
+    /// limits, or any window/element read is incomplete, rather than treating
+    /// incomplete discovery as empty password protection.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_password_rects_strict(
+        &self,
+        e: &IUIAutomationElement,
+        under_password: bool,
+        depth: usize,
+        count: &mut usize,
+        region: [f64; 4],
+        frame: [u32; 2],
+        deadline: Instant,
+        out: &mut Vec<[i64; 4]>,
+    ) -> Result<(), String> {
+        if Instant::now() >= deadline {
+            return Err("uia: password discovery timed out".into());
+        }
+        *count += 1;
+        if *count > MAX_NODES {
+            return Err("uia: password discovery exceeded node limit".into());
+        }
+        // SAFETY: cached property reads on this UIA element.
+        unsafe {
+            let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            let secret = under_password || is_password;
+            if secret {
+                let r = e.CachedBoundingRectangle().map_err(err("password bounding rect"))?;
+                let screen = [
+                    r.left as f64,
+                    r.top as f64,
+                    (r.right as f64 - r.left as f64).max(0.0),
+                    (r.bottom as f64 - r.top as f64).max(0.0),
+                ];
+                let mapped = uia::frame_rect(screen, region, frame);
+                if mapped[2] > 0 && mapped[3] > 0 {
+                    out.push(mapped);
+                }
+            }
+            if let Ok(children) = e.GetCachedChildren() {
+                let n = children.Length().map_err(err("password children length"))?;
+                if n > 0 && depth >= MAX_DEPTH {
+                    return Err("uia: password discovery exceeded depth limit".into());
+                }
+                for i in 0..n {
+                    let c = children.GetElement(i).map_err(err("password child element"))?;
+                    self.collect_password_rects_strict(&c, secret, depth + 1, count, region, frame, deadline, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn password_rects_strict(
+        &self,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Vec<[i64; 4]>, String> {
+        if frame[0] == 0 || frame[1] == 0 || region[2] <= 0.0 || region[3] <= 0.0 {
+            return Err("uia: invalid frame or region for password discovery".into());
+        }
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return Err("uia: the target app exited".into());
+        }
+        let windows = probe::windows();
+        let order = winlist::paint_order(&windows, target);
+        if order.is_empty() {
+            return Err("uia: no visible target window for password discovery".into());
+        }
+        let deadline = Instant::now() + TREE_TIMEOUT;
+        let mut count = 0usize;
+        let mut rects = Vec::new();
+        for (hwnd, _) in order.into_iter().rev() {
+            let (pid, root_hwnd) = probe::owner_of(probe::hwnd(hwnd));
+            if pid != target.pid {
+                return Err("uia: target window changed owner during password discovery".into());
+            }
+            // SAFETY: target-owned HWND verified immediately above.
+            let root = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root_hwnd), &self.cache) }
+                .map_err(err("incomplete window UIA cache"))?;
+            self.collect_password_rects_strict(&root, false, 0, &mut count, region, frame, deadline, &mut rects)?;
+        }
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return Err("uia: the target app exited during password discovery".into());
+        }
+        Ok(rects)
+    }
+
     /// One cached element to the pure struct; its value read only when allowed.
-    fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
+    fn read(
+        &mut self,
+        e: &IUIAutomationElement,
+        under_password: bool,
+        depth: usize,
+        deadline: Instant,
+    ) -> Result<UiaElement, String> {
+        if Instant::now() >= deadline {
+            return Err("uia: tree read timed out".into());
+        }
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
@@ -103,8 +210,8 @@ impl WinAx {
                 rect: [
                     r.left as i64,
                     r.top as i64,
-                    (r.right - r.left) as i64,
-                    (r.bottom - r.top) as i64,
+                    (r.right as i64 - r.left as i64).max(0),
+                    (r.bottom as i64 - r.top as i64).max(0),
                 ],
                 ..Default::default()
             };
@@ -121,11 +228,11 @@ impl WinAx {
             {
                 let n = children.Length().unwrap_or(0);
                 for i in 0..n {
-                    if self.store.len() >= MAX_NODES {
+                    if self.store.len() >= MAX_NODES || Instant::now() >= deadline {
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read(&c, under_password || is_password, depth + 1)?;
+                        let child = self.read(&c, under_password || is_password, depth + 1, deadline)?;
                         out.children.push(child);
                     }
                 }
@@ -191,7 +298,7 @@ impl Accessibility for WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut e = self.read(&root, false, 0)?;
+            let mut e = self.read(&root, false, 0, Instant::now() + TREE_TIMEOUT)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
@@ -205,6 +312,24 @@ impl Accessibility for WinAx {
             .ok_or("stale_target")?
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
+        // Re-verify live element identity, password status, and enabled state before acting.
+        unsafe {
+            let live_pid = live.CurrentProcessId().map_err(|_| "stale_target")? as u32;
+            if live_pid != target.pid || probe::start_time(target.pid) != Some(target.start_time) {
+                return Err("stale_target".into());
+            }
+            if live.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+                return Err("bad_command: cannot act on a password field".into());
+            }
+            if !matches!(action, AxAction::Focus) {
+                if !live.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                    return Err("element_disabled".into());
+                }
+                if live.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                    return Err("stale_target".into());
+                }
+            }
+        }
         let mut e = found;
         e.patterns = Self::patterns(&live);
         // The current text, to append to (never read for a password field:
@@ -252,5 +377,61 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+
+    fn password_rects_strict(
+        &self,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Vec<[i64; 4]>, String> {
+        WinAx::password_rects_strict(self, target, region, frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exited_target_and_empty_table_fail_closed() {
+        crate::win::init().ok();
+        let mut ax = WinAx::new().expect("UIAutomation COM init");
+        let missing = TargetBinding {
+            pid: u32::MAX - 1,
+            start_time: 12345,
+        };
+        let err = ax.tree(missing, [0.0, 0.0, 800.0, 600.0], [800, 600]).unwrap_err();
+        assert!(err.contains("exited"), "{err}");
+
+        let el = AxElement {
+            n: Some(1),
+            role: "button".into(),
+            title: Some("OK".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            enabled: Some(true),
+            x: 10,
+            y: 10,
+            w: 40,
+            h: 20,
+        };
+        assert_eq!(ax.act(missing, &el, &AxAction::Press).unwrap_err(), "stale_target");
+        assert!(
+            ax.password_rects_strict(missing, [0.0, 0.0, 800.0, 600.0], [800, 600])
+                .is_err(),
+            "password discovery must fail closed for exited target"
+        );
+        let live_self = TargetBinding {
+            pid: std::process::id(),
+            start_time: probe::start_time(std::process::id()).unwrap(),
+        };
+        assert!(
+            ax.password_rects_strict(live_self, [0.0, 0.0, 800.0, 600.0], [0, 600])
+                .is_err(),
+            "invalid frame must fail closed"
+        );
     }
 }

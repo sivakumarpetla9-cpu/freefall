@@ -122,6 +122,36 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
     out
 }
 
+/// Paint each `[x, y, w, h]` pixel rectangle solid opaque black `[0, 0, 0, 255]`
+/// inside a newly allocated copy of `src`, leaving `src` unmodified.
+/// Rectangles outside `[0..src.width, 0..src.height]` are clipped safely, and
+/// empty or negative-sized rectangles are ignored.
+pub fn mask_rects_black(src: &Bgra, rects: &[[i64; 4]]) -> Bgra {
+    let mut out = src.clone();
+    let max_x = out.width as i64;
+    let max_y = out.height as i64;
+    for &[rx, ry, rw, rh] in rects {
+        if rw <= 0 || rh <= 0 || max_x == 0 || max_y == 0 {
+            continue;
+        }
+        let x0 = rx.clamp(0, max_x) as u32;
+        let y0 = ry.clamp(0, max_y) as u32;
+        let x1 = rx.saturating_add(rw).clamp(0, max_x) as u32;
+        let y1 = ry.saturating_add(rh).clamp(0, max_y) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row = (y as usize * out.width as usize + x0 as usize) * 4;
+            let span = (x1 - x0) as usize * 4;
+            for px in out.data[row..row + span].chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    out
+}
+
 /// Scale down to at most `max_width` wide (box filter), keeping the aspect.
 pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     if src.width <= max_width {
@@ -390,5 +420,35 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+    }
+
+    #[test]
+    fn mask_rects_black_leaves_source_untouched_and_clips_safely() {
+        let original = solid(6, 4, [10, 20, 30]);
+        let masked = mask_rects_black(
+            &original,
+            &[
+                [1, 1, 2, 2],          // interior 2x2
+                [-2, -1, 3, 2],        // partially off-screen top-left -> [0..1, 0..1]
+                [5, 3, 10, 10],        // partially off-screen bottom-right -> [5..6, 3..4]
+                [10, 10, 4, 4],        // completely off-screen
+                [2, 2, 0, 3],          // empty width
+                [2, 2, 3, -1],         // negative height
+                [i64::MAX - 1, 0, 5, 1], // overflow-safe clamp
+            ],
+        );
+        // Original buffer is strictly immutable / untouched.
+        assert!(original.data.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let p = masked.px(x, y);
+            [p[0], p[1], p[2], p[3]]
+        };
+        assert_eq!(px(0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(1, 0), [10, 20, 30, 255]);
+        assert_eq!(px(1, 1), [0, 0, 0, 255]);
+        assert_eq!(px(2, 2), [0, 0, 0, 255]);
+        assert_eq!(px(3, 2), [10, 20, 30, 255]);
+        assert_eq!(px(5, 3), [0, 0, 0, 255]);
+        assert_eq!(px(4, 3), [10, 20, 30, 255]);
     }
 }

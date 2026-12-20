@@ -26,6 +26,16 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Capture for a local in-process transport without encoding a JPEG payload.
+    /// Backends that do not specialize local capture fall back to `grab`.
+    fn grab_local(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.grab(display, plan)
+    }
+    /// Drain the single-use raw BGRA buffer (`bytes`, `width`, `height`, `owner`)
+    /// retained by the most recent local capture, clearing any cached buffer.
+    fn take_last_bgra(&mut self) -> Option<(Vec<u8>, u32, u32, Option<TargetBinding>)> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +53,16 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Strictly discover password-field bounding rectangles in frame pixels for
+    /// the bound target. Fails closed when unimplemented or incomplete.
+    fn password_rects_strict(
+        &self,
+        _target: TargetBinding,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+    ) -> Result<Vec<[i64; 4]>, String> {
+        Err("ax: password_rects_strict not supported by this backend".into())
+    }
 }
 
 pub trait Input {
@@ -75,6 +95,10 @@ pub trait Input {
     /// fire. Backends that hold a button override it.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
+    }
+    /// Launch or activate an application safely without shell execution.
+    fn open_app(&mut self, _name: &str, _mode: Mode, _target: Option<TargetBinding>) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
     }
 }
 

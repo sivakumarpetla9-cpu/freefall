@@ -60,17 +60,19 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        LOST.store(false, Ordering::SeqCst);
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
                 // SAFETY: hooks are installed and removed on this thread, which
@@ -116,7 +118,11 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        Ok(Monitor {
+            rx,
+            thread,
+            join: Some(join),
+        })
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -140,6 +146,9 @@ impl Drop for Monitor {
         // SAFETY: ends the hook thread's message loop; it unhooks itself.
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }

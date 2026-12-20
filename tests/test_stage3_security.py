@@ -394,3 +394,35 @@ def test_element_sanitization_and_mcp_point_single_line():
 
     asyncio.run(call_point())
     assert called == [("act", {"lines": ['point "Click done \\"pwned\\""']})]
+
+
+def test_sec_l2_windows_config_dir_acl_verified_and_tightened(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from freefall.server import socket_path
+
+    if sys.platform != "win32":
+        return
+
+    fake_home = tmp_path / "home"
+    cfg_dir = fake_home / ".freefall"
+    cfg_dir.mkdir(parents=True)
+    # Seed a permissive Users read ACE on an isolated temp dir (never touches real %USERPROFILE%)
+    subprocess.run(
+        ["icacls", str(cfg_dir), "/grant", "*S-1-5-32-545:(OI)(CI)R"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    sock = socket_path(8765)
+    assert sock.parent == cfg_dir
+    out = subprocess.run(["icacls", str(cfg_dir)], check=True, capture_output=True, text=True, timeout=5).stdout
+    low = out.lower()
+    assert "builtin\\users" not in low
+    assert "everyone" not in low
+    # Idempotent second call succeeds with private ACLs already in place
+    assert socket_path(8765) == sock

@@ -12,8 +12,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+    SetForegroundWindow, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -83,6 +84,47 @@ pub fn image_path(pid: u32) -> Option<String> {
 
 pub fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut c_void)
+}
+
+pub fn is_valid_window(raw: isize) -> bool {
+    raw != 0 && unsafe { IsWindow(Some(hwnd(raw))) }.as_bool()
+}
+
+pub fn is_iconic_window(raw: isize) -> bool {
+    raw != 0 && unsafe { IsIconic(hwnd(raw)) }.as_bool()
+}
+
+pub fn raw_is_cloaked(raw: isize) -> bool {
+    if raw == 0 {
+        return true;
+    }
+    let mut cloaked = 0u32;
+    // SAFETY: read-only DWM attribute query on a window handle.
+    unsafe { DwmGetWindowAttribute(hwnd(raw), DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4) }.is_ok()
+        && cloaked != 0
+}
+
+pub fn foreground_hwnd() -> isize {
+    // SAFETY: plain read of the desktop foreground window handle.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Restore if minimized and request foreground focus for `raw`.
+/// Returns `true` only when `raw` is live and `SetForegroundWindow` succeeds.
+/// Callers that require foreground focus must still verify `foreground_hwnd()`.
+pub fn activate_window(raw: isize) -> bool {
+    if !is_valid_window(raw) {
+        return false;
+    }
+    let h = hwnd(raw);
+    // SAFETY: valid live HWND checked above; standard Win32 activation calls only.
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(h);
+        SetForegroundWindow(h).as_bool()
+    }
 }
 
 pub fn pid_of(h: HWND) -> u32 {
@@ -224,6 +266,12 @@ mod tests {
         // the exited process must answer None anyway. (From public #75.)
         assert_eq!(start_time(pid), None);
         assert_eq!(start_time(0), None);
+    }
+
+    #[test]
+    fn activate_window_rejects_invalid_hwnd() {
+        assert!(!activate_window(0));
+        assert!(!activate_window(-1));
     }
 
     #[test]

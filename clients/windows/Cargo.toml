@@ -28,10 +28,14 @@ freefall-client-core.workspace = true
 version = "=0.62.2"
 features = [
     "Foundation",
+    "Globalization",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media",
+    "Media_Ocr",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

@@ -20,7 +20,9 @@ param(
   [Parameter(Mandatory = $true)] [string] $PythonUrl,
   [Parameter(Mandatory = $true)] [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256,
   [string] $Version = "0.2.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  [string] $PythonArchive = "",
+  [string] $Wheelhouse = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,11 +48,16 @@ try {
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "clients\target" }
+Copy-Item -LiteralPath (Join-Path $TargetDir "release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 
 Write-Host "2/4 standalone Python, checked"
 $Archive = Join-Path $Out "python.tar.gz"
-Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+if ($PythonArchive) {
+  Copy-Item -LiteralPath $PythonArchive -Destination $Archive -Force
+} else {
+  Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+}
 $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
 if ($Actual -ne $PythonSha256.ToUpperInvariant()) { throw "Python archive SHA-256 is $Actual, expected $PythonSha256" }
 tar -xzf $Archive -C (Join-Path $Stage "brain")
@@ -60,7 +67,12 @@ if (-not (Test-Path -LiteralPath $Python)) { throw "the archive has no python\py
 
 Write-Host "3/4 brain and its pinned dependencies (wheels only)"
 $PyDir = Join-Path $Stage "brain\python"
-& $Python -I -m pip install --disable-pip-version-check --no-cache-dir --no-compile --no-warn-script-location --only-binary=:all: $Root
+$PipArgs = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-compile", "--no-warn-script-location", "--only-binary=:all:")
+if ($Wheelhouse) {
+  $PipArgs += @("--no-index", "--find-links", $Wheelhouse)
+}
+$PipArgs += $Root
+& $Python @PipArgs
 if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
 # Strip this machine's paths, as the macOS DMG build does:
 # - direct_url.json records the checkout this was installed from (file:///...);

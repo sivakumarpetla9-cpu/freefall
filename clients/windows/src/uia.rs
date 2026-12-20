@@ -168,6 +168,23 @@ pub fn frame_rect(screen: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 
     ]
 }
 
+/// Collect every bounding rectangle of password elements (and anything nested
+/// under them) after rects have been mapped into frame pixels.
+pub fn collect_password_rects(roots: &[UiaElement], out: &mut Vec<[i64; 4]>) {
+    fn walk(e: &UiaElement, under_password: bool, out: &mut Vec<[i64; 4]>) {
+        let secret = under_password || e.is_password;
+        if secret && e.rect[2] > 0 && e.rect[3] > 0 {
+            out.push(e.rect);
+        }
+        for c in &e.children {
+            walk(c, secret, out);
+        }
+    }
+    for r in roots {
+        walk(r, false, out);
+    }
+}
+
 /// The live element the session picked from the table: walked with the same
 /// rules as the table (other processes and password subtrees skipped), same
 /// role and names, rect within a pixel. None when it is gone.
@@ -477,5 +494,19 @@ mod tests {
             !property::CACHED.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+
+    #[test]
+    fn collect_password_rects_includes_password_fields_and_subtrees() {
+        let (mut window, _) = fixture();
+        window.children[0].children.push(UiaElement {
+            control_type: control::TEXT,
+            is_password: false,
+            rect: [12, 102, 20, 12],
+            ..Default::default()
+        });
+        let mut rects = Vec::new();
+        collect_password_rects(std::slice::from_ref(&window), &mut rects);
+        assert_eq!(rects, vec![[10, 100, 90, 30], [12, 102, 20, 12]]);
     }
 }

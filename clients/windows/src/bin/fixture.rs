@@ -25,17 +25,20 @@ mod app {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        RegisterClassW, SW_SHOW, SendMessageW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
     pub const NAME_ID: i32 = 1;
     pub const PASSWORD_ID: i32 = 2;
     pub const BUTTON_ID: i32 = 3;
+    const EM_SETSEL: u32 = 0x00B1;
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
@@ -109,6 +112,7 @@ mod app {
     pub fn run() -> windows::core::Result<()> {
         // SAFETY: a plain Win32 window on this thread with its message loop.
         unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = GetModuleHandleW(None)?;
             let class = w!("FreefallFixture");
             let wc = WNDCLASSW {
@@ -135,7 +139,7 @@ mod app {
                 None,
             )?;
             child(hwnd, w!("STATIC"), w!("Name"), 0, 100, [12, 16, 80, 20])?;
-            child(
+            let name_hwnd = child(
                 hwnd,
                 w!("EDIT"),
                 w!(""),
@@ -170,6 +174,18 @@ mod app {
             while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
                 == freefall_windows::hooks::Pumped::Message
             {
+                // Classic USER32 EDIT controls without a ComCtl32 v6 manifest ignore Ctrl+A;
+                // select all only when Windows delivers genuine Ctrl+A keydown to Name.
+                if msg.message == WM_KEYDOWN
+                    && msg.hwnd == name_hwnd
+                    && msg.wParam.0 == b'A' as usize
+                    && GetKeyState(VK_CONTROL.0 as i32) < 0
+                    && GetKeyState(VK_SHIFT.0 as i32) >= 0
+                    && GetKeyState(VK_MENU.0 as i32) >= 0
+                {
+                    let _ = SendMessageW(name_hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

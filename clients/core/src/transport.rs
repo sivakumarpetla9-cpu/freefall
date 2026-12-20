@@ -8,7 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,11 @@ pub enum Incoming {
 }
 
 pub trait Transport {
+    /// Whether this transport sends encoded video frames and JSON events over the wire.
+    /// Local transports skip JPEG compression and wire event serialization.
+    fn requires_media_frames(&self) -> bool {
+        true
+    }
     fn send_text(&mut self, text: String) -> Result<(), String>;
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String>;
     /// None when nothing arrived within `timeout`.
@@ -223,6 +228,175 @@ impl Transport for MemTransport {
     }
 }
 
+/// Zero-queue local transport for standalone Windows/desktop Agent sessions
+/// that run Stage 5/6 execution without a remote WebSocket brain server.
+/// Outbound frames/events are validated by `Client` and immediately discarded
+/// so repeated captures never accumulate unbounded buffers in memory.
+#[derive(Debug, Default)]
+pub struct LocalTransport {
+    closed: bool,
+    frames_dropped: u64,
+    messages_dropped: u64,
+}
+
+impl LocalTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn frames_dropped(&self) -> u64 {
+        self.frames_dropped
+    }
+
+    pub fn messages_dropped(&self) -> u64 {
+        self.messages_dropped
+    }
+}
+
+impl Transport for LocalTransport {
+    fn requires_media_frames(&self) -> bool {
+        false
+    }
+
+    fn send_text(&mut self, _text: String) -> Result<(), String> {
+        if self.closed {
+            return Err("local transport closed".into());
+        }
+        self.messages_dropped += 1;
+        Ok(())
+    }
+
+    fn send_binary(&mut self, _bytes: Vec<u8>) -> Result<(), String> {
+        if self.closed {
+            return Err("local transport closed".into());
+        }
+        self.frames_dropped += 1;
+        Ok(())
+    }
+
+    fn recv(&mut self, _timeout: Duration) -> Result<Option<Incoming>, String> {
+        if self.closed {
+            Ok(Some(Incoming::Closed))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn validate_python_file(raw: &str, source: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(format!("{source} Python path is empty or contains invalid characters"));
+    }
+    let candidate = PathBuf::from(trimmed);
+    let meta = std::fs::metadata(&candidate)
+        .map_err(|_| format!("{source} Python executable not found: {}", candidate.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{source} Python path is not a file: {}", candidate.display()));
+    }
+    Ok(candidate)
+}
+
+#[cfg(windows)]
+fn bundled_python_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(parent) = exe_dir.parent() {
+        out.push(parent.join("brain").join("python").join("python.exe"));
+    }
+    out.push(exe_dir.join("brain").join("python").join("python.exe"));
+    out
+}
+
+#[cfg(not(windows))]
+fn bundled_python_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(parent) = exe_dir.parent() {
+        out.push(parent.join("brain").join("python").join("bin").join("python3"));
+        out.push(parent.join("brain").join("python").join("python3"));
+    }
+    out.push(exe_dir.join("brain").join("python").join("bin").join("python3"));
+    out
+}
+
+fn venv_python_in_ancestors(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..6 {
+        let dir = cur?;
+        #[cfg(windows)]
+        let candidate = dir.join(".venv").join("Scripts").join("python.exe");
+        #[cfg(not(windows))]
+        let candidate = dir.join(".venv").join("bin").join("python");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Resolve Python interpreter path deterministically without scanning arbitrary
+/// system PATH directories, falling back strictly in approved priority order:
+/// 1. Explicit `--python` path (`python_bin`) — fail closed if invalid
+/// 2. `FREEFALL_PYTHON` env var — fail closed if invalid
+/// 3. Bundled sibling MSI Python (`..\brain\python\python.exe`)
+/// 4. Workspace `.venv` Python relative to current directory or executable
+pub fn resolve_python_with_roots(
+    explicit: Option<&str>,
+    env_python: Option<&str>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = explicit {
+        return validate_python_file(raw, "--python");
+    }
+    if let Some(raw) = env_python
+        && !raw.trim().is_empty()
+    {
+        return validate_python_file(raw, "FREEFALL_PYTHON");
+    }
+    if let Some(exe) = exe_path
+        && let Some(exe_dir) = exe.parent()
+    {
+        for candidate in bundled_python_candidates(exe_dir) {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(dir) = cwd
+        && let Some(found) = venv_python_in_ancestors(dir)
+    {
+        return Ok(found);
+    }
+    if let Some(exe) = exe_path
+        && let Some(exe_dir) = exe.parent()
+        && let Some(found) = venv_python_in_ancestors(exe_dir)
+    {
+        return Ok(found);
+    }
+    Err(
+        "no usable Python interpreter found (set --python PATH, FREEFALL_PYTHON, bundled brain\\python\\python.exe, or workspace .venv)"
+            .into(),
+    )
+}
+
+/// Resolve Python executable using explicit config, `FREEFALL_PYTHON`,
+/// sibling MSI layout, or workspace `.venv`.
+pub fn resolve_python_executable(explicit: Option<&str>) -> Result<PathBuf, String> {
+    let env_val = std::env::var("FREEFALL_PYTHON").ok();
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_python_with_roots(explicit, env_val.as_deref(), exe.as_deref(), cwd.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +430,98 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("empty session token"), "{err}");
+    }
+
+    #[test]
+    fn local_transport_drops_without_queueing_and_respects_close() {
+        let mut t = LocalTransport::new();
+        assert!(!t.is_closed());
+        assert_eq!(t.recv(Duration::from_millis(5)).unwrap(), None);
+        t.send_text("{\"type\":\"frame.meta\"}".into()).unwrap();
+        t.send_binary(vec![0u8; 4096]).unwrap();
+        assert_eq!(t.messages_dropped(), 1);
+        assert_eq!(t.frames_dropped(), 1);
+
+        t.close();
+        assert!(t.is_closed());
+        assert_eq!(t.recv(Duration::from_millis(5)).unwrap(), Some(Incoming::Closed));
+        assert!(t.send_text("x".into()).is_err());
+        assert!(t.send_binary(vec![1]).is_err());
+    }
+
+    #[test]
+    fn python_resolution_follows_priority_and_fails_closed() {
+        let root = std::env::temp_dir().join(format!("freefall-py-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("install").join("bin");
+        let msi_dir = root.join("install").join("brain").join("python");
+        let venv_dir = root.join("workspace").join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
+        let work_sub = root.join("workspace").join("clients");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&msi_dir).unwrap();
+        std::fs::create_dir_all(&venv_dir).unwrap();
+        std::fs::create_dir_all(&work_sub).unwrap();
+
+        let py_explicit = root.join("explicit_python.exe");
+        let py_env = root.join("env_python.exe");
+        let py_msi = msi_dir.join(if cfg!(windows) { "python.exe" } else { "python3" });
+        let py_venv = venv_dir.join(if cfg!(windows) { "python.exe" } else { "python" });
+        for p in [&py_explicit, &py_env, &py_msi, &py_venv] {
+            std::fs::write(p, b"stub").unwrap();
+        }
+        let fake_exe = bin_dir.join("freefall-windows.exe");
+        std::fs::write(&fake_exe, b"exe").unwrap();
+
+        // 1. Explicit overrides everything.
+        assert_eq!(
+            resolve_python_with_roots(
+                Some(py_explicit.to_str().unwrap()),
+                Some(py_env.to_str().unwrap()),
+                Some(&fake_exe),
+                Some(&work_sub),
+            )
+            .unwrap(),
+            py_explicit
+        );
+        // 2. Invalid explicit fails closed instead of falling back.
+        let bad_exp = root.join("missing_explicit.exe");
+        assert!(
+            resolve_python_with_roots(
+                Some(bad_exp.to_str().unwrap()),
+                Some(py_env.to_str().unwrap()),
+                Some(&fake_exe),
+                Some(&work_sub),
+            )
+            .is_err()
+        );
+        // 3. FREEFALL_PYTHON beats MSI and .venv, and invalid FREEFALL_PYTHON fails closed.
+        assert_eq!(
+            resolve_python_with_roots(None, Some(py_env.to_str().unwrap()), Some(&fake_exe), Some(&work_sub))
+                .unwrap(),
+            py_env
+        );
+        let bad_env = root.join("missing_env.exe");
+        assert!(
+            resolve_python_with_roots(None, Some(bad_env.to_str().unwrap()), Some(&fake_exe), Some(&work_sub))
+                .is_err()
+        );
+        // 4. Sibling MSI python beats workspace .venv.
+        assert_eq!(
+            resolve_python_with_roots(None, Some("   "), Some(&fake_exe), Some(&work_sub)).unwrap(),
+            py_msi
+        );
+        // 5. Workspace .venv resolves when bundled MSI python is absent.
+        std::fs::remove_file(&py_msi).unwrap();
+        assert_eq!(
+            resolve_python_with_roots(None, None, Some(&fake_exe), Some(&work_sub)).unwrap(),
+            py_venv
+        );
+        // 6. None found fails cleanly.
+        let empty_dir = root.join("isolated");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let no_exe = empty_dir.join("app.exe");
+        assert!(resolve_python_with_roots(None, None, Some(&no_exe), Some(&empty_dir)).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

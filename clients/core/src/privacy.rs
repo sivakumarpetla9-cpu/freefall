@@ -269,6 +269,141 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     (table, truncated)
 }
 
+/// Non-actionable visual span classification for [`OcrObservation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrSpanKind {
+    Line,
+    Word,
+}
+
+/// One locally recognized OCR span from a Private-mode, password-masked frame.
+///
+/// Explicitly non-actionable: carries no `#N` UIA element ID and cannot be
+/// converted into an [`AxElement`] or used as a `press #N` / `type #N` /
+/// `focus #N` target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrObservation {
+    pub text: String,
+    /// Bounding box `[x, y, w, h]` in pixels of the captured frame.
+    pub rect_px: [i64; 4],
+    /// Center coordinate `[cx, cy]` in pixels of the captured frame.
+    pub center_px: [i64; 2],
+    /// Normalized `[x, y, w, h]` on a `0..=1000` coordinate grid.
+    pub rect_norm1000: [i64; 4],
+    pub confidence: Option<f32>,
+    pub source: String,
+    pub kind: OcrSpanKind,
+    pub owner: TargetBinding,
+}
+
+/// Unified internal screen representation keeping actionable UIA `#N` elements
+/// strictly separated from non-actionable OCR observations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenState {
+    pub frame_seq: Option<u32>,
+    pub display: u32,
+    pub frame: [u32; 2],
+    pub region: [f64; 4],
+    /// Bound target in Private mode; `None` in FullScreen mode.
+    pub owner: Option<TargetBinding>,
+    /// Existing UIA elements with unchanged `#1..#N` identifiers.
+    pub uia_elements: Vec<AxElement>,
+    pub uia_truncated: bool,
+    /// Explicitly separate, non-actionable OCR collection (always empty in FullScreen).
+    pub ocr_observations: Vec<OcrObservation>,
+}
+
+fn validate_ocr_observations(
+    ocr: &[OcrObservation],
+    target: TargetBinding,
+    frame: [u32; 2],
+) -> Result<(), String> {
+    for obs in ocr {
+        if obs.owner != target {
+            return Err("ocr observation owner does not match bound target".into());
+        }
+        if obs.source != "ocr" {
+            return Err("ocr observation has invalid source identifier".into());
+        }
+        if obs.rect_px[2] <= 0 || obs.rect_px[3] <= 0 {
+            return Err("ocr observation has empty bounding rect".into());
+        }
+        if obs.rect_px[0] < 0
+            || obs.rect_px[1] < 0
+            || obs.rect_px[0].saturating_add(obs.rect_px[2]) > frame[0] as i64
+            || obs.rect_px[1].saturating_add(obs.rect_px[3]) > frame[1] as i64
+        {
+            return Err("ocr observation exceeds captured frame bounds".into());
+        }
+        if !obs.rect_norm1000.iter().all(|&v| (0..=1000).contains(&v)) {
+            return Err("ocr observation normalized bounds out of range".into());
+        }
+    }
+    Ok(())
+}
+
+impl ScreenState {
+    /// Full-screen representation: holds geometry only (`uia_elements` and
+    /// `ocr_observations` remain empty fail-closed).
+    pub fn fullscreen(frame_seq: Option<u32>, display: u32, region: [f64; 4], frame: [u32; 2]) -> Self {
+        ScreenState {
+            frame_seq,
+            display,
+            frame,
+            region,
+            owner: None,
+            uia_elements: Vec::new(),
+            uia_truncated: false,
+            ocr_observations: Vec::new(),
+        }
+    }
+
+    /// Private-mode unified representation preserving UIA `#1..#N` action
+    /// elements untouched and validating every non-actionable OCR item.
+    pub fn private(
+        frame_seq: Option<u32>,
+        display: u32,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+        roots: &[AxNode],
+        ocr_observations: Vec<OcrObservation>,
+    ) -> Result<Self, String> {
+        if frame[0] == 0 || frame[1] == 0 || !region.iter().all(|v| v.is_finite()) || region[2] <= 0.0 || region[3] <= 0.0 {
+            return Err("invalid screen geometry for Private screen state".into());
+        }
+        validate_ocr_observations(&ocr_observations, target, frame)?;
+        let (uia_elements, uia_truncated) = element_table(roots, target, frame);
+        Ok(ScreenState {
+            frame_seq,
+            display,
+            frame,
+            region,
+            owner: Some(target),
+            uia_elements,
+            uia_truncated,
+            ocr_observations,
+        })
+    }
+
+    /// Attach sanitized OCR observations to an existing Private-mode snapshot.
+    /// Always fails closed for FullScreen snapshots or foreign/malformed items.
+    pub fn attach_ocr(&mut self, ocr_observations: Vec<OcrObservation>) -> Result<(), String> {
+        let target = self
+            .owner
+            .ok_or_else(|| "cannot attach OCR observations to FullScreen state".to_string())?;
+        validate_ocr_observations(&ocr_observations, target, self.frame)?;
+        self.ocr_observations = ocr_observations;
+        Ok(())
+    }
+
+    /// Resolve an actionable `#N` reference strictly from UIA elements.
+    /// OCR observations are never indexed or returned as action targets.
+    pub fn action_element(&self, n: u32) -> Option<&AxElement> {
+        self.uia_elements.iter().find(|e| e.n == Some(n))
+    }
+}
+
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else
 /// None. Another app's name never leaves the client.
 pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope) -> Option<String> {
@@ -442,6 +577,139 @@ mod tests {
         assert_eq!(
             frontmost_for_wire(Some(OTHER), &CaptureScope::FullScreen { display: 1 }),
             None
+        );
+    }
+
+    #[test]
+    fn unified_screen_keeps_uia_ids_separate_from_non_actionable_ocr() {
+        let mut root = node("group", "win", APP, [0, 0, 400, 300]);
+        let mut pw = node("field", "Password", APP, [10, 80, 200, 24]);
+        pw.secure = true;
+        root.children = vec![
+            node("field", "User", APP, [10, 20, 200, 24]),
+            node("button", "Submit", APP, [10, 120, 80, 28]),
+            pw,
+        ];
+        let obs = OcrObservation {
+            text: "Helper hint".into(),
+            rect_px: [220, 20, 90, 20],
+            center_px: [265, 30],
+            rect_norm1000: [550, 66, 225, 66],
+            confidence: None,
+            source: "ocr".into(),
+            kind: OcrSpanKind::Line,
+            owner: APP,
+        };
+        let state = ScreenState::private(
+            Some(1),
+            1,
+            APP,
+            [0.0, 0.0, 400.0, 300.0],
+            [400, 300],
+            &[root],
+            vec![obs.clone()],
+        )
+        .unwrap();
+
+        // UIA IDs remain #1 and #2, unchanged from element_table().
+        assert_eq!(state.uia_elements.len(), 2);
+        assert_eq!(state.action_element(1).unwrap().title.as_deref(), Some("User"));
+        assert_eq!(state.action_element(2).unwrap().title.as_deref(), Some("Submit"));
+        // Non-UIA IDs (e.g. #3 if fabricated) never resolve to OCR observations.
+        assert!(state.action_element(3).is_none());
+        assert_eq!(state.ocr_observations, vec![obs]);
+
+        // FullScreen rejects OCR attachment fail-closed.
+        let mut fs = ScreenState::fullscreen(Some(2), 1, [0.0, 0.0, 400.0, 300.0], [400, 300]);
+        assert!(fs.attach_ocr(state.ocr_observations.clone()).is_err());
+        assert!(fs.ocr_observations.is_empty());
+
+        // Foreign OCR observation or forged source is rejected fail-closed.
+        let foreign = OcrObservation {
+            owner: OTHER,
+            ..state.ocr_observations[0].clone()
+        };
+        assert!(
+            ScreenState::private(Some(3), 1, APP, [0.0, 0.0, 400.0, 300.0], [400, 300], &[], vec![foreign]).is_err()
+        );
+        let forged_source = OcrObservation {
+            source: "uia".into(),
+            ..state.ocr_observations[0].clone()
+        };
+        assert!(
+            ScreenState::private(
+                Some(4),
+                1,
+                APP,
+                [0.0, 0.0, 400.0, 300.0],
+                [400, 300],
+                &[],
+                vec![forged_source]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_out_of_frame_ocr_coordinates() {
+        let valid = OcrObservation {
+            text: "Valid".into(),
+            rect_px: [10, 10, 50, 20],
+            center_px: [35, 20],
+            rect_norm1000: [25, 33, 125, 66],
+            confidence: None,
+            source: "ocr".into(),
+            kind: OcrSpanKind::Line,
+            owner: APP,
+        };
+        let bad_cases = [
+            OcrObservation {
+                rect_px: [-1, 10, 50, 20],
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_px: [10, -2, 50, 20],
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_px: [10, 10, 0, 20],
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_px: [10, 10, 50, -5],
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_px: [360, 10, 50, 20], // exceeds width 400
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_px: [10, 290, 50, 20], // exceeds height 300
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_px: [i64::MAX, 0, 10, 10], // overflow-safe bounds
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_norm1000: [25, 33, 1001, 66],
+                ..valid.clone()
+            },
+            OcrObservation {
+                rect_norm1000: [-1, 33, 100, 66],
+                ..valid.clone()
+            },
+        ];
+        for bad in bad_cases {
+            assert!(
+                ScreenState::private(Some(1), 1, APP, [0.0, 0.0, 400.0, 300.0], [400, 300], &[], vec![bad.clone()])
+                    .is_err(),
+                "expected invalid OCR coords rejected: {bad:?}"
+            );
+        }
+        assert!(ScreenState::private(Some(1), 1, APP, [0.0, 0.0, 400.0, 300.0], [0, 300], &[], vec![]).is_err());
+        assert!(
+            ScreenState::private(Some(1), 1, APP, [f64::NAN, 0.0, 400.0, 300.0], [400, 300], &[], vec![]).is_err()
         );
     }
 }

@@ -13,8 +13,10 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -84,10 +86,83 @@ def session_token_path(port: int) -> Path:
     return socket_path(port).with_name(f"session-{port}.json")
 
 
+_WIN_PERMISSIVE_ACE_RE = re.compile(
+    r"(?:^|[\s\\])(?:everyone|authenticated users|builtin\\users|users):", re.I
+)
+_WIN_SID_RE = re.compile(r"\bS-1-\d+(?:-\d+)+\b")
+
+
+def _ensure_private_windows_dir(directory: Path) -> None:
+    """Verify ~/.freefall is not a symlink and holds private per-user ACLs."""
+    if directory.exists() and directory.is_symlink():
+        raise PermissionError("~/.freefall must not be a symlink")
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise PermissionError("~/.freefall must be a real directory")
+
+    acl = subprocess.run(
+        ["icacls", str(directory)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if acl.returncode != 0:
+        raise PermissionError("unable to verify ~/.freefall permissions")
+    if not any(_WIN_PERMISSIVE_ACE_RE.search(line) for line in acl.stdout.splitlines()):
+        return
+
+    who = subprocess.run(
+        ["whoami", "/user"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    sid_match = _WIN_SID_RE.search(who.stdout)
+    if who.returncode != 0 or sid_match is None:
+        raise PermissionError("unable to determine current Windows user SID for ~/.freefall")
+    user_sid = sid_match.group(0)
+
+    tighten = subprocess.run(
+        [
+            "icacls",
+            str(directory),
+            "/inheritance:r",
+            "/remove",
+            "*S-1-1-0",
+            "/remove",
+            "*S-1-5-11",
+            "/remove",
+            "*S-1-5-32-545",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            f"*{user_sid}:(OI)(CI)F",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if tighten.returncode != 0:
+        raise PermissionError("failed to apply private per-user ACLs on ~/.freefall")
+
+    recheck = subprocess.run(
+        ["icacls", str(directory)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if recheck.returncode != 0 or any(_WIN_PERMISSIVE_ACE_RE.search(line) for line in recheck.stdout.splitlines()):
+        raise PermissionError("~/.freefall must have private per-user ACLs")
+
+
 def socket_path(port):
     directory = Path.home() / ".freefall"
     if sys.platform == "win32":
-        directory.mkdir(parents=True, exist_ok=True)
+        _ensure_private_windows_dir(directory)
         return directory / f"control-{port}.json"
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.stat()
