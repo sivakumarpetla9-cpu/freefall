@@ -206,7 +206,7 @@ jobs:
       - name: SBOM (SPDX, from the dependency graph)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/freefall-sbom.spdx.json
+        run: python3 scripts/ci/fetch_sbom.py --repo "$GITHUB_REPOSITORY" --output dist/freefall-sbom.spdx.json
       - name: SHA256SUMS
         working-directory: dist
         run: |
