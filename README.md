@@ -22,7 +22,29 @@ Freefall is a voice and screen agent for macOS that works with any model: OpenAI
 
 ## Install
 
-macOS 14 or later. Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases).
+macOS 14 or later (primary desktop app), with **Windows 11 x64** (`v0.2.0` CLI Agent REPL, per-user MSI installer, setup wizard, Windows.Graphics.Capture, UI Automation, Windows OCR, push-to-talk WinMM/STT, SAPI5 TTS, and stdio MCP client) and Linux (`x86_64` AppImage) support. Windows binaries and the per-user MSI are currently **unsigned**.
+
+> **Windows v0.2.0 Validation Status:** Core Rust, Windows backend, security, optimization, and MSI packaging checks passed on the Windows 11 development host. Clean-machine MSI installation validation (`Stage 7.7`) is currently **blocked pending an external clean Windows 11 x64 environment** (`Windows 11 Home` lacks Hyper-V/Sandbox). See [docs/INSTALLATION.md](docs/INSTALLATION.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+### Windows 11 x64 Quick Start
+
+Install the per-user MSI (no administrator privileges required) and run the first-run setup wizard and Agent REPL:
+
+```powershell
+msiexec /i Freefall-0.2.0-x64.msi
+freefall-windows setup
+freefall-windows agent --offline-planner --mode guide --private notepad
+```
+
+Full Windows guides:
+- [Installation Guide](docs/INSTALLATION.md) — Windows x64 requirements, per-user MSI, bundled Python 3.13.18, unsigned-MSI note, uninstall
+- [Quick Start](docs/QUICKSTART.md) — `freefall-windows agent` REPL, slash commands, safe computer-use examples, cancellation
+- [Configuration](docs/CONFIGURATION.md) — AI providers, Windows Credential Manager, Python discovery, `~/.freefall/windows-setup.json`
+- [Voice & Speech](docs/VOICE.md) — Push-to-talk `/voice`, microphone/cloud consent, `whisper-local` / cloud STT, SAPI5 TTS
+- [MCP Integration](docs/MCP.md) — Explicit `--mcp-config`, server approval, env isolation, tool permissions
+- [Security](docs/SECURITY.md) — Session auth, `FrameGuard`, Private OCR password masking, prompt-injection sanitization, limits
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — Installer, Python probe, AI, microphone, UIA/OCR, and MCP diagnostics
+- [Development](docs/DEVELOPMENT.md) — Rust + CPython 3.13 setup on Windows, `CARGO_TARGET_DIR`, sequential builds, E2E & packaging tests
 
 <p>
   <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
@@ -386,7 +408,7 @@ Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL
 |---|---|---|---|
 | Open source | Yes, MIT | No | No (an old MIT snapshot exists) |
 | Models | Any: OpenAI, Anthropic, Gemini, OpenRouter, local | OpenAI only | Chosen by the vendor |
-| Platforms | macOS; Windows and Linux in preview | macOS | macOS and Windows |
+| Platforms | macOS 14+; Windows 11 x64 (Agent REPL CLI & per-user MSI, unsigned; clean-VM install pending); Linux AppImage (preview) | macOS | macOS and Windows |
 | Price | Free, you pay your model usage | ChatGPT Pro, from $100 a month | Free tier, $20 and $100 plans |
 
 Details for other products as of December 2026.
@@ -473,7 +495,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases). Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** Freefall runs on macOS 14 or later. For Windows 11 x64, `v0.2.0` adds `freefall-windows.exe` with a per-user terminal Agent REPL, interactive setup wizard, Windows DPAPI credential storage, native `Windows.Graphics.Capture` + UI Automation + `Windows.Media.Ocr`, push-to-talk STT (`whisper-local`, OpenAI, Gemini), SAPI5 TTS, stdio MCP integration, and an unsigned per-user MSI bundling CPython `3.13.18` (see [docs/INSTALLATION.md](docs/INSTALLATION.md)). Note: Drive mode is disabled in the headless Windows CLI, and clean-VM MSI validation remains pending an external clean Windows 11 host. Linux has a preview AppImage for X11 and Wayland.
 
 ## Roadmap
 
